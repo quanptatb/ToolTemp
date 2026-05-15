@@ -8,6 +8,7 @@ import argparse
 import html
 import sys
 import webbrowser
+import zipfile
 
 # Cho phép chạy script trong thư mục này dù virtualenv được tạo ở máy khác.
 for site_packages in (Path(__file__).resolve().parent / ".venv" / "lib").glob(
@@ -65,6 +66,24 @@ visible_column_widths = {
 }
 
 hidden_print_columns = ("A", "B", "L")
+
+# ===== BIZEN / KIỂM THỰC =====
+ncc_file = Path("mẫu/BIZEN - CATERING_Nhà cung cấp_Lưới.xlsx")
+template_file = Path("mẫu/Mẫu kiểm thực.xlsx")  # single file with B1, B2 and B3 sheets
+b1_template_sheet = "B1"
+b2_template_sheet = "B2"
+b3_template_sheet = "B3"
+
+# B1 layout constants
+B1_DATE_CELL = (13, 18)      # R13 — Ngày
+B1_DATA_START = 18           # Row 18 = first data row in section I
+B1_SECTION2_GAP = 6          # gap rows between section I and section II
+
+# B2/B3 layout constants
+B2_DATE_CELL = (10, 13)     # M10 — Ngày
+B2_DATA_START = 14           # Row 14 = first data row for B2
+B3_DATA_START = 14           # Row 14 = first data row for B3
+B3_HEADER_ROWS = 8           # B3 section header takes 8 rows
 
 
 def normalized_value(raw_value, previous_value=None):
@@ -490,6 +509,646 @@ def format_workbook_bytes(file_bytes, filename):
     return output.getvalue()
 
 
+# ===== BIZEN PROCESSING =====
+
+
+def load_supplier_data():
+    """Load supplier lookup from the NCC file.
+    Returns dict: normalised ingredient name → supplier info dict.
+    """
+    if not ncc_file.exists():
+        return {}
+
+    wb = load_workbook(ncc_file, data_only=True)
+    ws = wb.active
+    suppliers = {}
+
+    for row in range(2, ws.max_row + 1):
+        raw_name = ws.cell(row, 2).value  # Tên nguyên vật liệu
+        if not raw_name or not isinstance(raw_name, str):
+            continue
+        key = " ".join(raw_name.split()).upper()
+        if key in suppliers:
+            continue
+        suppliers[key] = {
+            "ten_ncc": ws.cell(row, 4).value or "",          # Tên nhà cung cấp
+            "thoi_gian": ws.cell(row, 5).value or "",        # Thời gian giao
+            "dia_chi": ws.cell(row, 6).value or "",          # Địa chỉ
+            "nguoi_giao": ws.cell(row, 7).value or "",       # Tên người giao
+            "chung_tu": ws.cell(row, 8).value or "",         # Chứng từ, hóa đơn
+            "giay_dk_ty": ws.cell(row, 9).value or "",       # Giấy ĐK VS thú y
+            "giay_kiem_dich": ws.cell(row, 10).value or "",   # Giấy kiểm thử
+            "sdt": ws.cell(row, 11).value or "",             # SĐT
+        }
+
+    wb.close()
+    return suppliers
+
+
+def parse_time_value(raw):
+    """Convert supplier time (string like '5:30' or '6:00' or time obj) to time."""
+    from datetime import time as dt_time
+    if isinstance(raw, dt_time):
+        return raw
+    if isinstance(raw, (datetime, date)):
+        return raw.time() if hasattr(raw, "time") else dt_time(5, 30)
+    if isinstance(raw, str):
+        raw = raw.strip().replace(".", ":")
+        parts = raw.split(":")
+        try:
+            return dt_time(int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+        except (ValueError, IndexError):
+            pass
+    return dt_time(5, 30)
+
+
+def _aggregate_ingredients(bom_rows):
+    """Aggregate ingredients from BOM rows: group by NVL name, sum khối lượng."""
+    ingredients = {}
+    for r in bom_rows:
+        nvl_key = " ".join(str(r["ten_nvl"]).split()).upper()
+        if not nvl_key:
+            continue
+        mon_name = " ".join(str(r["ten_mon"]).split()).upper()
+        if nvl_key not in ingredients:
+            ingredients[nvl_key] = {
+                "ten": nvl_key,
+                "ten_mon": mon_name,
+                "khoi_luong": 0,
+                "dvt": r["dvt_dc"],
+            }
+        kl = r["khoi_luong_dc"]
+        if isinstance(kl, (int, float)):
+            ingredients[nvl_key]["khoi_luong"] += kl
+        else:
+            try:
+                ingredients[nvl_key]["khoi_luong"] += float(kl)
+            except (ValueError, TypeError):
+                pass
+    return list(ingredients.values())
+
+
+def _aggregate_dishes(bom_rows):
+    """Group dishes from BOM rows: unique (ca, ten_mon, so_luong), collect NVL list."""
+    dishes = {}
+    dish_order = []
+    for r in bom_rows:
+        mon_key = " ".join(str(r["ten_mon"]).split()).upper()
+        ca = str(r["ca"]).strip()
+        so_luong = r["so_luong"]
+        dish_id = (ca, mon_key, so_luong)
+
+        if dish_id not in dishes:
+            dishes[dish_id] = {
+                "ca": ca,
+                "ten_mon": mon_key,
+                "so_luong": so_luong,
+                "nguyen_lieu": [],
+            }
+            dish_order.append(dish_id)
+
+        nvl_name = " ".join(str(r["ten_nvl"]).split()).upper()
+        kl = r["khoi_luong_dc"]
+        dvt = str(r["dvt_dc"]).strip().upper() if r["dvt_dc"] else ""
+
+        if isinstance(kl, (int, float)):
+            kl_rounded = round(kl, 2)
+            # Format: strip trailing zeros (23.85 not 23.850000)
+            kl_str = f"{kl_rounded:g}"
+            if dvt in ("KG",):
+                kl_text = f"{nvl_name} {kl_str}KG"
+            elif dvt in ("MIẾNG", "QUẢ", "CÂY", "HŨ"):
+                kl_text = f"{nvl_name} {int(kl_rounded)} {dvt}"
+            else:
+                kl_text = f"{nvl_name} {kl_str}{dvt}"
+        else:
+            kl_text = f"{nvl_name} {kl}{dvt}"
+
+        dishes[dish_id]["nguyen_lieu"].append(kl_text)
+
+    return [dishes[d] for d in dish_order]
+
+
+def parse_bizen_data(file_bytes):
+    """Parse BIZEN BOM file and group by company (ma_kh).
+    Returns (date_val, company_data) where company_data is a dict:
+        { company_name: (ingredient_list, dish_list) }
+    """
+    wb = load_workbook(BytesIO(file_bytes), data_only=True)
+    ws = wb.active
+
+    bom_rows = []
+    date_val = None
+
+    for row in range(2, ws.max_row + 1):
+        no = ws.cell(row, 1).value
+        if no is None:
+            continue
+        ngay = ws.cell(row, 2).value
+        if date_val is None and isinstance(ngay, (datetime, date)):
+            date_val = ngay
+        bom_rows.append({
+            "ngay": ngay,
+            "ma_kh": str(ws.cell(row, 3).value or "UNKNOWN").strip().upper(),
+            "ca": ws.cell(row, 4).value or "Ca 1",
+            "so_luong": ws.cell(row, 5).value or 0,
+            "ten_mon": ws.cell(row, 6).value or "",
+            "ten_nvl": ws.cell(row, 7).value or "",
+            "khoi_luong_dm": ws.cell(row, 8).value or 0,
+            "dvt_dm": ws.cell(row, 9).value or "",
+            "khoi_luong_dc": ws.cell(row, 10).value or 0,
+            "dvt_dc": ws.cell(row, 11).value or "",
+        })
+
+    wb.close()
+
+    if not bom_rows:
+        raise ValueError("File BIZEN không có dữ liệu BOM.")
+
+    if date_val is None:
+        date_val = datetime.now()
+
+    # Group rows by company (ma_kh)
+    rows_by_company = {}
+    company_order = []
+    for r in bom_rows:
+        company = r["ma_kh"]
+        if company not in rows_by_company:
+            rows_by_company[company] = []
+            company_order.append(company)
+        rows_by_company[company].append(r)
+
+    # Aggregate ingredients and dishes per company
+    company_data = {}
+    for company in company_order:
+        company_rows = rows_by_company[company]
+        ingredient_list = _aggregate_ingredients(company_rows)
+        dish_list = _aggregate_dishes(company_rows)
+        company_data[company] = (ingredient_list, dish_list)
+
+    return date_val, company_data
+
+
+def ca_label(ca_raw):
+    """Convert 'Ca 1' → 'CA1-10:30', 'Ca 2' → 'CA2-17:00'."""
+    ca = str(ca_raw).strip().upper().replace(" ", "")
+    if "2" in ca:
+        return "CA2-17:00"
+    if "3" in ca:
+        return "CA3-22:00"
+    return "CA1-10:30"
+
+
+import re
+
+_SIZE_PATTERN = re.compile(
+    r"\s*(?:SIZE\s*\d+|S\s*\d+)\s*$", re.IGNORECASE
+)
+
+_SEAFOOD_KEYWORDS = (
+    "CÁ", "TÔM", "MỰC", "CUA", "ỐC", "SÒ", "NGHÊU",
+    "HÀU", "ẾCH", "TÉP", "GHẸ", "BỀ BỀ", "HẢI SẢN",
+)
+
+
+def strip_size_suffix(name):
+    """Remove size suffixes (S8, S10, SIZE 8…) from ingredient name.
+    Used for NCC lookup so 'CÁ ĐỔNG LAI SIZE 8' matches 'CÁ ĐỔNG LAI'.
+    """
+    return _SIZE_PATTERN.sub("", name).strip()
+
+
+def is_seafood(name):
+    """Check if ingredient/dish name is seafood-related."""
+    upper = name.upper()
+    return any(kw in upper for kw in _SEAFOOD_KEYWORDS)
+
+
+def _save_row_styles(ws, row, max_col):
+    """Capture font/fill/border/alignment/number_format for every column in *row*."""
+    styles = {}
+    for col in range(1, max_col + 1):
+        cell = ws.cell(row, col)
+        styles[col] = {
+            "font": copy(cell.font),
+            "fill": copy(cell.fill),
+            "border": copy(cell.border),
+            "alignment": copy(cell.alignment),
+            "number_format": cell.number_format,
+        }
+    return styles
+
+
+def _apply_row_styles(ws, row, styles):
+    """Apply previously-saved styles to every column in *row*."""
+    for col, s in styles.items():
+        cell = ws.cell(row, col)
+        cell.font = s["font"]
+        cell.fill = s["fill"]
+        cell.border = s["border"]
+        cell.alignment = s["alignment"]
+        cell.number_format = s["number_format"]
+
+
+def _replace_numbering_formulas(ws, row, max_col):
+    """Replace formula-based numbering row with sequential static numbers.
+    Static numbers set the counter; each formula increments it by 1.
+    """
+    counter = 0
+    for col in range(1, max_col + 1):
+        val = ws.cell(row, col).value
+        if isinstance(val, (int, float)):
+            counter = int(val)
+        elif isinstance(val, str) and val.startswith("="):
+            counter += 1
+            ws.cell(row, col).value = counter
+
+
+def _range_coord(min_col, min_row, max_col, max_row):
+    return (
+        f"{get_column_letter(min_col)}{min_row}:"
+        f"{get_column_letter(max_col)}{max_row}"
+    )
+
+
+def _insert_rows_preserving_merges(ws, row_idx, amount):
+    """Insert rows and manually shift merged ranges.
+
+    openpyxl moves cell values on insert_rows(), but merged ranges in this
+    workbook are not shifted reliably. Rebuilding the ranges keeps the user's
+    template layout intact, especially B1 section II below section I.
+    """
+    if amount <= 0:
+        return
+
+    merged_ranges = list(ws.merged_cells.ranges)
+    for merged_range in merged_ranges:
+        ws.unmerge_cells(str(merged_range))
+
+    ws.insert_rows(row_idx, amount)
+
+    for merged_range in merged_ranges:
+        min_row = merged_range.min_row
+        max_row = merged_range.max_row
+        if min_row >= row_idx:
+            min_row += amount
+            max_row += amount
+        elif max_row >= row_idx:
+            max_row += amount
+
+        ws.merge_cells(
+            _range_coord(
+                merged_range.min_col,
+                min_row,
+                merged_range.max_col,
+                max_row,
+            )
+        )
+
+
+def _row_merge_specs(ws, row):
+    """Return column spans merged on a single template row."""
+    specs = []
+    for merged_range in ws.merged_cells.ranges:
+        if merged_range.min_row == row and merged_range.max_row == row:
+            specs.append((merged_range.min_col, merged_range.max_col))
+    return specs
+
+
+def _apply_row_merges(ws, row, merge_specs):
+    for min_col, max_col in merge_specs:
+        if min_col < max_col:
+            ws.merge_cells(
+                start_row=row,
+                start_column=min_col,
+                end_row=row,
+                end_column=max_col,
+            )
+
+
+def _date_parts(date_val):
+    if isinstance(date_val, (datetime, date)):
+        return date_val.strftime("%d"), date_val.strftime("%m"), date_val.strftime("%Y")
+    return "01", "01", "2026"
+
+
+def _date_text(date_val):
+    return date_val.strftime("%d/%m/%Y") if isinstance(date_val, (datetime, date)) else ""
+
+
+def _set_print_fit(ws, print_area):
+    ws.print_area = print_area
+    ws.row_breaks.brk = []
+    ws.col_breaks.brk = []
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+
+
+def _keep_only_sheet(wb, sheet_name):
+    for name in list(wb.sheetnames):
+        if name != sheet_name:
+            del wb[name]
+
+
+def _copy_sheet_into_workbook(src_ws, dst_wb, title):
+    dst_ws = dst_wb.create_sheet(title)
+
+    for row in range(1, src_ws.max_row + 1):
+        for col in range(1, src_ws.max_column + 1):
+            src_cell = src_ws.cell(row, col)
+            dst_cell = dst_ws.cell(row, col)
+            dst_cell.value = src_cell.value
+            if src_cell.has_style:
+                dst_cell.font = copy(src_cell.font)
+                dst_cell.fill = copy(src_cell.fill)
+                dst_cell.border = copy(src_cell.border)
+                dst_cell.alignment = copy(src_cell.alignment)
+                dst_cell.number_format = src_cell.number_format
+                dst_cell.protection = copy(src_cell.protection)
+
+    for merged_range in src_ws.merged_cells.ranges:
+        dst_ws.merge_cells(str(merged_range))
+
+    for letter, dim in src_ws.column_dimensions.items():
+        dst_ws.column_dimensions[letter].width = dim.width
+        dst_ws.column_dimensions[letter].hidden = dim.hidden
+
+    for row_num, dim in src_ws.row_dimensions.items():
+        dst_ws.row_dimensions[row_num].height = dim.height
+        dst_ws.row_dimensions[row_num].hidden = dim.hidden
+
+    dst_ws.sheet_view.showGridLines = src_ws.sheet_view.showGridLines
+    dst_ws.page_setup.paperSize = src_ws.page_setup.paperSize
+    dst_ws.page_setup.orientation = src_ws.page_setup.orientation
+    dst_ws.page_setup.fitToWidth = src_ws.page_setup.fitToWidth
+    dst_ws.page_setup.fitToHeight = src_ws.page_setup.fitToHeight
+    dst_ws.page_margins = copy(src_ws.page_margins)
+    dst_ws.print_options = copy(src_ws.print_options)
+    if src_ws.print_area:
+        dst_ws.print_area = src_ws.print_area
+
+    return dst_ws
+
+
+def _format_b1_weight(kl, dvt):
+    if isinstance(dvt, str) and dvt.upper() in ("MIẾNG", "QUẢ", "CÂY", "HŨ"):
+        try:
+            return f"{int(float(kl))} {dvt}"
+        except (TypeError, ValueError):
+            return f"{kl} {dvt}"
+    return round(kl, 3) if isinstance(kl, float) else kl
+
+
+def _replace_b1_section2_numbering(ws):
+    for row in range(1, ws.max_row + 1):
+        value = ws.cell(row, 1).value
+        if isinstance(value, str) and value.strip().startswith("II."):
+            _replace_numbering_formulas(ws, row + 4, 18)
+            return
+
+
+def build_b1_from_template(date_val, ingredient_list, supplier_data, company_name=""):
+    """Build B1 from the new template while preserving section II.
+
+    Data is inserted above the original blank row in section I. That means each
+    generated row pushes the second table down by exactly one row, preserving the
+    user's spacing and formatting below the first table.
+    """
+    if not template_file.exists():
+        raise ValueError(f"Không tìm thấy file template: {template_file}")
+
+    wb_tmpl = load_workbook(template_file)
+    ws = wb_tmpl[b1_template_sheet]
+
+    ws.cell(B1_DATE_CELL[0], B1_DATE_CELL[1]).value = date_val  # R13
+    _replace_numbering_formulas(ws, B1_DATA_START - 1, 18)
+
+    tmpl_max_col = 18  # columns A-R
+    data_styles = _save_row_styles(ws, B1_DATA_START, tmpl_max_col)
+    data_height = ws.row_dimensions[B1_DATA_START].height
+    data_merges = _row_merge_specs(ws, B1_DATA_START)
+
+    needed = len(ingredient_list)
+    if needed:
+        _insert_rows_preserving_merges(ws, B1_DATA_START, needed)
+    _replace_b1_section2_numbering(ws)
+
+    for idx, ingredient in enumerate(ingredient_list):
+        row = B1_DATA_START + idx
+        ws.row_dimensions[row].height = data_height
+        _apply_row_styles(ws, row, data_styles)
+
+        nvl_name = ingredient["ten"]
+        kl = ingredient["khoi_luong"]
+        dvt = ingredient.get("dvt", "Kg")
+        kl_display = _format_b1_weight(kl, dvt)
+
+        lookup_name = strip_size_suffix(nvl_name) if is_seafood(nvl_name) else nvl_name
+        sup = supplier_data.get(lookup_name, {}) or supplier_data.get(nvl_name, {})
+        thoi_gian = parse_time_value(sup.get("thoi_gian", "5:30"))
+        sdt_raw = sup.get("sdt", "")
+        sdt = str(sdt_raw).strip() if sdt_raw else ""
+        if sdt and not sdt.startswith("0") and sdt.isdigit() and len(sdt) >= 9:
+            sdt = "0" + sdt
+
+        display_name = nvl_name
+        ten_mon = ingredient.get("ten_mon", "")
+        if is_seafood(nvl_name) and ten_mon:
+            display_name = ten_mon
+
+        ws.cell(row, 1).value = idx + 1
+        ws.cell(row, 2).value = display_name
+        ws.cell(row, 3).value = date_val
+        ws.cell(row, 4).value = thoi_gian
+        ws.cell(row, 5).value = kl_display
+        ws.cell(row, 6).value = sup.get("ten_ncc", "")
+        ws.cell(row, 7).value = sdt
+        ws.cell(row, 8).value = sup.get("dia_chi", "")
+        ws.cell(row, 9).value = sup.get("nguoi_giao", "")
+        ws.cell(row, 10).value = sup.get("chung_tu", "")
+        ws.cell(row, 11).value = None
+        ws.cell(row, 12).value = sup.get("giay_dk_ty", "") or 0
+        ws.cell(row, 13).value = sup.get("giay_kiem_dich", "") or None
+        ws.cell(row, 14).value = "x"
+        ws.cell(row, 15).value = None
+        ws.cell(row, 16).value = None
+        ws.cell(row, 17).value = None
+        ws.cell(row, 18).value = None
+
+        _apply_row_merges(ws, row, data_merges)
+
+    _set_print_fit(ws, f"A1:R{ws.max_row}")
+    _keep_only_sheet(wb_tmpl, ws.title)
+    ws.title = "B1"
+    return wb_tmpl
+
+
+def _prepare_single_table_sheet(sheet_name, date_val, data_start, max_col):
+    if not template_file.exists():
+        raise ValueError(f"Không tìm thấy file template: {template_file}")
+
+    wb_tmpl = load_workbook(template_file)
+    ws = wb_tmpl[sheet_name]
+    _replace_numbering_formulas(ws, data_start - 1, max_col)
+
+    styles = _save_row_styles(ws, data_start, max_col)
+    row_height = ws.row_dimensions[data_start].height
+    row_merges = _row_merge_specs(ws, data_start)
+    return wb_tmpl, ws, styles, row_height, row_merges
+
+
+def build_b2_from_template(date_val, dish_list):
+    """Build B2 using the new standalone B2 sheet."""
+    wb_tmpl, ws, data_styles, data_height, data_merges = _prepare_single_table_sheet(
+        b2_template_sheet, date_val, B2_DATA_START, 13
+    )
+
+    ws.cell(B2_DATE_CELL[0], B2_DATE_CELL[1]).value = date_val  # M10
+    day, month, year = _date_parts(date_val)
+    ws.cell(7, 1).value = (
+        f"Thời gian kiểm tra/ Checking time: 7 giờ/hour 30 phút/minute "
+        f"ngày/day {day} Tháng/month {month} năm/year {year}"
+    )
+
+    needed = len(dish_list)
+    if needed:
+        _insert_rows_preserving_merges(ws, B2_DATA_START, needed)
+
+    date_display = _date_text(date_val)
+    for idx, dish in enumerate(dish_list):
+        row = B2_DATA_START + idx
+        ws.row_dimensions[row].height = data_height
+        _apply_row_styles(ws, row, data_styles)
+
+        ca = ca_label(dish["ca"])
+        nguyen_lieu_text = ", ".join(dish["nguyen_lieu"])
+        ws.cell(row, 1).value = idx + 1
+        ws.cell(row, 2).value = ca
+        ws.cell(row, 3).value = dish["ten_mon"]
+        ws.cell(row, 4).value = nguyen_lieu_text
+        ws.cell(row, 5).value = dish["so_luong"]
+        ws.cell(row, 6).value = f"8:30\n{date_display}"
+        ws.cell(row, 7).value = f"10:00\n{date_display}"
+        ws.cell(row, 8).value = "ĐẠT"
+        ws.cell(row, 9).value = "ĐẠT"
+        ws.cell(row, 10).value = "ĐẠT"
+        ws.cell(row, 11).value = "X"
+        ws.cell(row, 12).value = None
+        ws.cell(row, 13).value = None
+        _apply_row_merges(ws, row, data_merges)
+
+    last_row = max(ws.max_row, B2_DATA_START + needed)
+    _set_print_fit(ws, f"A1:M{last_row}")
+    _keep_only_sheet(wb_tmpl, ws.title)
+    ws.title = "B2"
+    return wb_tmpl
+
+
+def build_b3_from_template(date_val, dish_list):
+    """Build B3 using the new standalone B3 sheet."""
+    wb_tmpl, ws, data_styles, data_height, data_merges = _prepare_single_table_sheet(
+        b3_template_sheet, date_val, B3_DATA_START, 10
+    )
+
+    day, month, year = _date_parts(date_val)
+    ws.cell(9, 1).value = (
+        f"Thời gian kiểm tra/ Checking time: 10 giờ/hour 20 phút/minute "
+        f"ngày/day {day} Tháng/month {month} năm/year {year}"
+    )
+
+    needed = len(dish_list)
+    if needed:
+        _insert_rows_preserving_merges(ws, B3_DATA_START, needed)
+
+    date_display = _date_text(date_val)
+    for idx, dish in enumerate(dish_list):
+        row = B3_DATA_START + idx
+        ws.row_dimensions[row].height = data_height
+        _apply_row_styles(ws, row, data_styles)
+
+        ca = ca_label(dish["ca"])
+        ws.cell(row, 1).value = idx + 1
+        ws.cell(row, 2).value = ca
+        ws.cell(row, 3).value = dish["ten_mon"]
+        ws.cell(row, 4).value = dish["so_luong"]
+        ws.cell(row, 5).value = f"10:20\n{date_display}"
+        ws.cell(row, 6).value = f"10:30\n{date_display}"
+        ws.cell(row, 7).value = "ĐẠT"
+        ws.cell(row, 8).value = "X"
+        ws.cell(row, 9).value = None
+        ws.cell(row, 10).value = None
+        _apply_row_merges(ws, row, data_merges)
+
+    last_row = max(ws.max_row, B3_DATA_START + needed)
+    _set_print_fit(ws, f"A1:J{last_row}")
+    _keep_only_sheet(wb_tmpl, ws.title)
+    ws.title = "B3"
+    return wb_tmpl
+
+
+def _build_company_workbook(date_val, ingredient_list, dish_list, supplier_data, company_name):
+    """Build a single workbook with B1, B2 and B3 sheets for one company."""
+    wb_out = build_b1_from_template(date_val, ingredient_list, supplier_data, company_name)
+    wb_b2 = build_b2_from_template(date_val, dish_list)
+    wb_b3 = build_b3_from_template(date_val, dish_list)
+
+    _copy_sheet_into_workbook(wb_b2["B2"], wb_out, "B2")
+    _copy_sheet_into_workbook(wb_b3["B3"], wb_out, "B3")
+    wb_b2.close()
+    wb_b3.close()
+
+    output = BytesIO()
+    wb_out.save(output)
+    wb_out.close()
+    return output.getvalue()
+
+
+def process_bizen_bytes(file_bytes, filename):
+    """Process BIZEN upload: parse BOM, load suppliers, build B1 + B2 + B3 per company.
+    Returns (output_bytes, output_name, content_type).
+    - Single company  → .xlsx file
+    - Multiple companies → .zip containing one .xlsx per company
+    """
+    if not file_bytes:
+        raise ValueError("File Excel đang trống.")
+
+    safe_name = safe_filename(filename)
+    if Path(safe_name).suffix.lower() not in {".xlsx", ".xlsm"}:
+        raise ValueError("Vui lòng chọn file Excel .xlsx hoặc .xlsm.")
+
+    # Parse BOM data — grouped by company
+    date_val, company_data = parse_bizen_data(file_bytes)
+
+    # Load supplier data
+    supplier_data = load_supplier_data()
+
+    date_str = date_val.strftime("%d.%m.%Y") if isinstance(date_val, (datetime, date)) else "output"
+    xlsx_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+    if len(company_data) == 1:
+        # Single company — return a single .xlsx
+        company_name = list(company_data.keys())[0]
+        ingredient_list, dish_list = company_data[company_name]
+        output_bytes = _build_company_workbook(
+            date_val, ingredient_list, dish_list, supplier_data, company_name
+        )
+        output_name = f"KIỂM THỰC - {company_name} - {date_str}.xlsx"
+        return output_bytes, output_name, xlsx_mime
+
+    # Multiple companies — build a ZIP containing one .xlsx per company
+    zip_buffer = BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for company_name, (ingredient_list, dish_list) in company_data.items():
+            xlsx_bytes = _build_company_workbook(
+                date_val, ingredient_list, dish_list, supplier_data, company_name
+            )
+            xlsx_name = f"KIỂM THỰC - {company_name} - {date_str}.xlsx"
+            zf.writestr(xlsx_name, xlsx_bytes)
+
+    output_name = f"KIỂM THỰC - {date_str}.zip"
+    return zip_buffer.getvalue(), output_name, "application/zip"
+
 def parse_uploaded_file(headers, body):
     content_type = headers.get("Content-Type", "")
     marker = "boundary="
@@ -563,6 +1222,28 @@ index_html = """<!doctype html>
       --accent-strong: #0d4039;
       --soft: #e8f3f0;
       --danger: #9f2d2d;
+    }
+    .nav-bar {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 20px;
+    }
+    .nav-link {
+      padding: 8px 16px;
+      border-radius: 6px;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--line);
+      transition: all .15s ease;
+    }
+    .nav-link:hover { color: var(--accent); border-color: var(--accent); }
+    .nav-link.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
     }
     * { box-sizing: border-box; }
     body {
@@ -726,6 +1407,10 @@ index_html = """<!doctype html>
 </head>
 <body>
   <main>
+    <nav class="nav-bar">
+      <a href="/" class="nav-link active">BOM đi chợ</a>
+      <a href="/bizen" class="nav-link">Kiểm thực BIZEN</a>
+    </nav>
     <div class="top">
       <h1>Định dạng BOM đi chợ</h1>
       <div class="badge">A4 dọc · 1 trang · in đen trắng</div>
@@ -851,6 +1536,287 @@ def error_html(message):
 </body>
 </html>"""
 
+bizen_html = """<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiểm thực BIZEN</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --panel: #ffffff;
+      --text: #17202a;
+      --muted: #5b6673;
+      --line: #d8dee6;
+      --accent: #1a5276;
+      --accent-strong: #154360;
+      --soft: #d6eaf8;
+      --danger: #9f2d2d;
+    }
+    .nav-bar {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 20px;
+    }
+    .nav-link {
+      padding: 8px 16px;
+      border-radius: 6px;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--panel);
+      border: 1px solid var(--line);
+      transition: all .15s ease;
+    }
+    .nav-link:hover { color: var(--accent); border-color: var(--accent); }
+    .nav-link.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: Arial, Helvetica, sans-serif;
+      color: var(--text);
+      background:
+        linear-gradient(180deg, #ffffff 0, var(--bg) 260px),
+        var(--bg);
+    }
+    main {
+      width: min(920px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 40px 0;
+    }
+    .top {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 20px;
+      margin-bottom: 22px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 28px;
+      line-height: 1.2;
+    }
+    .badge {
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--muted);
+      padding: 9px 12px;
+      border-radius: 6px;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: 0 16px 36px rgba(31, 42, 55, 0.08);
+      overflow: hidden;
+    }
+    .form {
+      padding: 26px;
+      display: grid;
+      gap: 20px;
+    }
+    .drop {
+      display: grid;
+      place-items: center;
+      min-height: 260px;
+      border: 2px dashed #aab5c2;
+      border-radius: 8px;
+      background: #fbfcfd;
+      cursor: pointer;
+      transition: border-color .18s ease, background .18s ease;
+    }
+    .drop:hover, .drop.is-dragover {
+      border-color: var(--accent);
+      background: var(--soft);
+    }
+    .drop input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .drop-inner {
+      display: grid;
+      justify-items: center;
+      gap: 12px;
+      text-align: center;
+      padding: 22px;
+    }
+    .icon {
+      width: 58px;
+      height: 58px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      background: var(--soft);
+      color: var(--accent);
+    }
+    .icon svg {
+      width: 30px;
+      height: 30px;
+    }
+    .file-title {
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .file-subtitle {
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .status {
+      min-height: 24px;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .status.error {
+      color: var(--danger);
+      font-weight: 700;
+    }
+    button {
+      min-width: 190px;
+      border: 0;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #ffffff;
+      padding: 14px 20px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button:hover { background: var(--accent-strong); }
+    button:disabled {
+      background: #9aa7b2;
+      cursor: not-allowed;
+    }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      border-top: 1px solid var(--line);
+      background: #f9fafb;
+    }
+    .step {
+      padding: 18px 20px;
+      border-right: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .step:last-child { border-right: 0; }
+    .step strong {
+      display: block;
+      color: var(--text);
+      font-size: 15px;
+      margin-bottom: 4px;
+    }
+    @media (max-width: 720px) {
+      main { width: min(100% - 20px, 920px); padding: 24px 0; }
+      .top { align-items: flex-start; flex-direction: column; }
+      h1 { font-size: 23px; }
+      .drop { min-height: 220px; }
+      .actions { align-items: stretch; flex-direction: column; }
+      button { width: 100%; }
+      .steps { grid-template-columns: 1fr; }
+      .step { border-right: 0; border-bottom: 1px solid var(--line); }
+      .step:last-child { border-bottom: 0; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <nav class="nav-bar">
+      <a href="/" class="nav-link">BOM đi chợ</a>
+      <a href="/bizen" class="nav-link active">Kiểm thực BIZEN</a>
+    </nav>
+    <div class="top">
+      <h1>Kiểm thực BIZEN</h1>
+      <div class="badge">B1 + B2 + B3 · Tự tra NCC · Nhiều công ty</div>
+    </div>
+    <section class="panel">
+      <form class="form" action="/bizen-format" method="post" enctype="multipart/form-data">
+        <label class="drop" id="drop">
+          <input id="file" name="excel_file" type="file" accept=".xlsx,.xlsm" required>
+          <span class="drop-inner">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <path d="M14 2v6h6"></path>
+                <path d="M12 18v-6"></path>
+                <path d="m9 15 3 3 3-3"></path>
+              </svg>
+            </span>
+            <span class="file-title" id="fileTitle">Chọn file BIZEN Pivot table</span>
+            <span class="file-subtitle">File BOM Bếp tại chỗ (Pivot table) — hỗ trợ nhiều công ty — kéo thả hoặc bấm chọn</span>
+          </span>
+        </label>
+        <div class="actions">
+          <div class="status" id="status">Chưa chọn file</div>
+          <button id="submit" type="submit" disabled>Xuất Kiểm thực B1 + B2 + B3</button>
+        </div>
+      </form>
+      <div class="steps">
+        <div class="step"><strong>1. Chọn file BIZEN</strong>File Pivot table — BOM Bếp tại chỗ (1 hoặc nhiều công ty).</div>
+        <div class="step"><strong>2. Xuất file</strong>Tool tự tách công ty, tra NCC, gom món, điền form.</div>
+        <div class="step"><strong>3. Kiểm tra</strong>Nhiều công ty → file ZIP. Mở file, kiểm tra rồi in.</div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const drop = document.getElementById('drop');
+    const file = document.getElementById('file');
+    const title = document.getElementById('fileTitle');
+    const status = document.getElementById('status');
+    const submit = document.getElementById('submit');
+    const form = document.querySelector('form');
+
+    function updateFileName() {
+      const selected = file.files && file.files[0];
+      title.textContent = selected ? selected.name : 'Chọn file BIZEN Pivot table';
+      status.textContent = selected ? 'Sẵn sàng xuất kiểm thực' : 'Chưa chọn file';
+      status.classList.remove('error');
+      submit.disabled = !selected;
+    }
+
+    file.addEventListener('change', updateFileName);
+    drop.addEventListener('dragover', event => {
+      event.preventDefault();
+      drop.classList.add('is-dragover');
+    });
+    drop.addEventListener('dragleave', () => drop.classList.remove('is-dragover'));
+    drop.addEventListener('drop', event => {
+      event.preventDefault();
+      drop.classList.remove('is-dragover');
+      if (event.dataTransfer.files.length) {
+        file.files = event.dataTransfer.files;
+        updateFileName();
+      }
+    });
+    form.addEventListener('submit', () => {
+      submit.disabled = true;
+      status.textContent = 'Đang xử lý file...';
+      window.setTimeout(() => {
+        submit.disabled = false;
+        status.textContent = file.files[0] ? 'Có thể xuất lại file' : 'Chưa chọn file';
+      }, 3000);
+    });
+  </script>
+</body>
+</html>
+"""
+
 
 class BomFormatterHandler(BaseHTTPRequestHandler):
     server_version = "BomFormatter/1.0"
@@ -868,13 +1834,16 @@ class BomFormatterHandler(BaseHTTPRequestHandler):
         if self.path in {"/", "/index.html"}:
             self.send_text(200, index_html)
             return
+        if self.path == "/bizen":
+            self.send_text(200, bizen_html)
+            return
         if self.path == "/health":
             self.send_text(200, "OK", "text/plain; charset=utf-8")
             return
         self.send_text(404, error_html("Không tìm thấy trang."))
 
     def do_POST(self):
-        if self.path != "/format":
+        if self.path not in {"/format", "/bizen-format"}:
             self.send_text(404, error_html("Không tìm thấy trang."))
             return
 
@@ -887,14 +1856,16 @@ class BomFormatterHandler(BaseHTTPRequestHandler):
 
             body = self.rfile.read(content_length)
             filename, file_bytes = parse_uploaded_file(self.headers, body)
-            output_bytes = format_workbook_bytes(file_bytes, filename)
-            download_name = output_filename(filename)
+
+            if self.path == "/bizen-format":
+                output_bytes, download_name, content_type = process_bizen_bytes(file_bytes, filename)
+            else:
+                output_bytes = format_workbook_bytes(file_bytes, filename)
+                download_name = output_filename(filename)
+                content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
             self.send_response(200)
-            self.send_header(
-                "Content-Type",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )
+            self.send_header("Content-Type", content_type)
             self.send_header(
                 "Content-Disposition", content_disposition_filename(download_name)
             )
